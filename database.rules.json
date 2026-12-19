@@ -1,0 +1,59 @@
+{
+  "rules": {
+    "rooms": {
+      ".indexOn": ["createdAt"],
+      ".read": "auth != null && query.orderByChild == 'createdAt' && query.endAt <= now - 86400000",
+      "$code": {
+        ".read": "auth != null",
+        ".write": "auth != null && !newData.exists() && data.child('createdAt').val() < now - 86400000",
+        "host": {
+          ".write": "auth != null && !data.exists() && newData.val() === auth.uid"
+        },
+        "createdAt": {
+          ".write": "auth != null && !data.exists() && newData.parent().child('host').val() === auth.uid",
+          ".validate": "newData.val() === now"
+        },
+        "songCount": {
+          ".write": "auth != null && newData.parent().child('host').val() === auth.uid",
+          ".validate": "newData.isNumber()"
+        },
+        "state": {
+          ".write": "auth != null && newData.parent().child('host').val() === auth.uid"
+        },
+        "feed": {
+          ".write": "auth != null && root.child('rooms').child($code).child('host').val() === auth.uid"
+        },
+        "players": {
+          "$pid": {
+            ".write": "auth != null && root.child('rooms').child($code).child('host').val() === auth.uid",
+            "name": { ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 20" },
+            "online": {
+              ".write": "auth != null && data.parent().child('uid').val() === auth.uid",
+              ".validate": "newData.isBoolean()"
+            }
+          }
+        },
+        "claims": {
+          "$k": {
+            ".write": "auth != null && !data.exists() && newData.child('uid').val() === auth.uid",
+            ".validate": "newData.hasChildren(['uid', 'name'])",
+            "name": { ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 20" },
+            "result": {
+              ".write": "auth != null && root.child('rooms').child($code).child('host').val() === auth.uid"
+            }
+          }
+        },
+        "guesses": {
+          "$song": {
+            "$k": {
+              ".write": "auth != null && !data.exists() && root.child('rooms').child($code).child('players').child(newData.child('pid').val() + '').child('uid').val() === auth.uid && root.child('rooms').child($code).child('state/phase').val() === 'playing' && root.child('rooms').child($code).child('state/song').val() + '' === $song",
+              ".validate": "newData.hasChildren(['pid', 'text', 'at'])",
+              "text": { ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 80" },
+              "at": { ".validate": "newData.val() === now" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
