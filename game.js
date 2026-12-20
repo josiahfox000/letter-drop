@@ -49,7 +49,7 @@ const fits = {   // which words suit each mode
   starts: w => w.w.length >= 4,
   missing: w => w.w.length >= 5,
   mystery: w => w.w.length >= 5 && w.w.length <= 12,
-  scramble: w => w.w.length >= 5 && w.w.length <= 9,
+  scramble: w => w.w.length >= 5 && w.w.length <= 9 && !w.noScramble,   // noScramble: the jumble also spells another word
   spell: w => true
 };
 
@@ -122,6 +122,7 @@ function createReferee(game, saved) {
   let scores = { ...(saved?.scores || {}) };
   let answers = { ...(saved?.answers || {}) };   // for the current question: pid -> { tries, ok, pts, ms }
   let seen = new Set(saved?.seen || []);
+  const played = new Set(saved?.played || []);   // everyone who has answered at least once this game
   const cur = () => qs[s.q];
   const roundEnds = i => i + 1 >= qs.length || qs[i + 1].round !== qs[i].round;
 
@@ -155,6 +156,7 @@ function createReferee(game, saved) {
     judge({ key, pid, text, q, now = Date.now() }) {
       if (s.phase !== "playing" || q !== s.q || seen.has(key)) return { type: "ignored" };
       seen.add(key);
+      played.add(pid);
       const a = answers[pid] ||= { tries: 0, ok: false, pts: 0, ms: 0 };
       if (a.ok || a.tries >= cur().tries) return { type: "ignored" };
       a.tries++;
@@ -167,7 +169,8 @@ function createReferee(game, saved) {
       return { type: "wrong", left: cur().tries - a.tries };
     },
     isRoundEnd: () => roundEnds(s.q),
-    snapshot() { return { state: { ...s }, scores: { ...scores }, answers: JSON.parse(JSON.stringify(answers)), seen: [...seen] }; }
+    played: () => played,
+    snapshot() { return { state: { ...s }, scores: { ...scores }, answers: JSON.parse(JSON.stringify(answers)), seen: [...seen], played: [...played] }; }
   };
 }
 
@@ -192,25 +195,31 @@ function standings(players, scores) {
   return rows;
 }
 // Team score is the average per member, so a team of 3 can beat a team of 5.
-function teamStandings(players, scores, n) {
-  const rows = TEAMS.slice(0, n).map((t, i) => ({ team: i, name: t.name, color: t.color, total: 0, size: 0 }));
+// counted: only these players count toward the average (people who've actually played), so no-shows don't drag a team down.
+function teamStandings(players, scores, n, counted) {
+  const rows = TEAMS.slice(0, n).map((t, i) => ({ team: i, name: t.name, color: t.color, total: 0, size: 0, active: 0, members: [] }));
   Object.entries(players || {}).forEach(([pid, p]) => {
     const r = rows[p.team]; if (!r) return;
-    r.size++; r.total += scores?.[pid] ?? p.score ?? 0;
+    r.size++; r.members.push(p.name);
+    if (counted && !counted.has(pid)) return;
+    r.active++; r.total += scores?.[pid] ?? p.score ?? 0;
   });
-  rows.forEach(r => { r.score = r.size ? Math.round(r.total / r.size) : 0; });
+  rows.forEach(r => { r.score = r.active ? Math.round(r.total / r.active) : 0; });
   rows.sort((a, b) => b.score - a.score);
   rows.forEach((r, i) => { r.place = i && r.score === rows[i - 1].score ? rows[i - 1].place : i + 1; });
   return rows;
 }
 
-// Who gets a name: a new player, the offline owner's spot, or "taken" while the owner is online.
-function resolveClaim(players, uid, name) {
+// Who gets a name: a new player, their own seat back, or "taken" while the owner is online.
+// An offline seat with that name ("exists") is only handed over when the person confirms it's them on a new phone,
+// so a second "Mom" can't take the first Mom's seat and score by accident.
+function resolveClaim(players, uid, name, takeover) {
   const want = String(name || "").trim().toLowerCase();
   for (const [pid, p] of Object.entries(players || {})) {
     if (String(p.name || "").trim().toLowerCase() !== want) continue;
     if (p.uid === uid) return { action: "same", pid };
-    return p.online ? { action: "taken" } : { action: "reassign", pid };
+    if (p.online) return { action: "taken" };
+    return takeover ? { action: "reassign", pid } : { action: "exists" };
   }
   return { action: "create", pid: "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6) };
 }

@@ -54,11 +54,19 @@ function patchPrompt(el, v, big) {
 const SPEAKER = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none"/></svg>`;
 
 // ---------- sound ----------
-let ctx = null;
+let ctx = null, out = null, lastDing = 0;
 function initAudio() {
-  try { ctx ||= new (window.AudioContext || window.webkitAudioContext)(); if (ctx.state === "suspended") ctx.resume(); } catch {}
+  try {
+    if (!ctx) {   // everything goes through one volume and a limiter, so 20 dings at once don't distort
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const comp = ctx.createDynamicsCompressor(); out = ctx.createGain(); out.gain.value = 0.8;
+      out.connect(comp).connect(ctx.destination);
+    }
+    if (ctx.state !== "running") ctx.resume();   // iPhones leave it "interrupted" after a lock or a call
+  } catch {}
   speech.unlock();
 }
+const audioOn = () => !!ctx && ctx.state === "running";
 function beep(notes, type = "sine", vol = 0.18) {
   if (!ctx) return;
   const t0 = ctx.currentTime;
@@ -66,11 +74,15 @@ function beep(notes, type = "sine", vol = 0.18) {
     const o = ctx.createOscillator(), g = ctx.createGain();
     o.type = type; o.frequency.value = f;
     g.gain.setValueAtTime(0, t0 + at); g.gain.linearRampToValueAtTime(vol, t0 + at + 0.01); g.gain.exponentialRampToValueAtTime(0.001, t0 + at + len);
-    o.connect(g).connect(ctx.destination); o.start(t0 + at); o.stop(t0 + at + len + 0.05);
+    o.connect(g).connect(out); o.start(t0 + at); o.stop(t0 + at + len + 0.05);
   });
 }
 const sfx = {
-  right: () => beep([[880, 0, 0.12], [1320, 0.08, 0.25]], "triangle", 0.12),
+  right() {   // at most one ding every 300ms, and none while the TV is reading a word
+    const now = Date.now();
+    if (now - lastDing < 300 || speech.speaking()) return;
+    lastDing = now; beep([[880, 0, 0.12], [1320, 0.08, 0.25]], "triangle", 0.12);
+  },
   wrong: () => beep([[180, 0, 0.18], [150, 0.12, 0.25]], "square", 0.06),
   start: () => beep([[523, 0, 0.12], [659, 0.1, 0.12], [784, 0.2, 0.3]], "triangle"),
   end: () => beep([[784, 0, 0.12], [659, 0.12, 0.12], [523, 0.24, 0.4]], "triangle"),
@@ -80,31 +92,36 @@ const sfx = {
 // ---------- speech (Spelling Bee round, on the TV) ----------
 const speech = (() => {
   const ok = "speechSynthesis" in window;
-  let voice = null, unlocked = false;
+  let voice = null, unlocked = false, gen = 0, talking = false;
   const pick = () => {
     const vs = ok ? speechSynthesis.getVoices().filter(v => /^en[-_]US/i.test(v.lang)) : [];
     voice = vs.find(v => /samantha|aria|jenny|google us english|ava|allison/i.test(v.name)) || vs.find(v => v.localService) || vs[0] || null;
   };
   if (ok) { pick(); speechSynthesis.addEventListener?.("voiceschanged", pick); }
-  const say = (text, rate = 0.85) => new Promise(res => {
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const say = (text, rate = 0.85, volume = 1) => new Promise(res => {
     const u = new SpeechSynthesisUtterance(text);
     if (voice) u.voice = voice;
-    u.lang = "en-US"; u.rate = rate; u.onend = u.onerror = res;
+    u.lang = "en-US"; u.rate = rate; u.volume = volume; u.onend = u.onerror = res;
     speechSynthesis.speak(u);
     setTimeout(res, 8000);   // never hang if a browser forgets to fire onend
   });
   return {
     ok,
-    unlock() { if (ok && !unlocked) { unlocked = true; speechSynthesis.speak(new SpeechSynthesisUtterance(" ")); } },
-    // The word, the sentence, then the word again.
+    hasVoices: () => ok && speechSynthesis.getVoices().length > 0,
+    speaking: () => talking,
+    unlock() { if (ok && !unlocked) { unlocked = true; say("ready", 1, 0); } },   // a real word at zero volume; some browsers skip a blank one
+    // The word, the sentence, then the word again. A newer call (or stop) cuts an older one off.
     async word(word, sentence) {
       if (!ok) return;
-      speechSynthesis.cancel();
-      await say(word, 0.75);
-      if (sentence) { await new Promise(r => setTimeout(r, 400)); await say(sentence, 0.9); }
-      await new Promise(r => setTimeout(r, 400)); await say(word, 0.75);
+      const me = ++gen;
+      speechSynthesis.cancel(); talking = true;
+      await wait(80);   // Chrome and Safari can drop a line spoken right after a cancel
+      const steps = [() => say(word, 0.75), () => wait(400), () => sentence && say(sentence, 0.9), () => wait(400), () => say(word, 0.75)];
+      for (const step of steps) { if (me !== gen) return; await step(); }
+      if (me === gen) talking = false;
     },
-    stop() { if (ok) speechSynthesis.cancel(); }
+    stop() { gen++; talking = false; if (ok) speechSynthesis.cancel(); }
   };
 })();
 
@@ -178,7 +195,7 @@ function route() {
   home();
 }
 
-window.LD = Object.assign(window.LD || {}, { CFG, G, esc, store, view, ord, $, tiles, wordTiles, prompt, patchPrompt, initAudio, sfx, speech,
+window.LD = Object.assign(window.LD || {}, { CFG, G, esc, store, view, ord, $, tiles, wordTiles, prompt, patchPrompt, initAudio, audioOn, sfx, speech,
   relay, qrSvg, newCode, cleanCode, joinUrl, stayAwake, notSetUp, home, configured: () => !!CFG.firebase, LOGO });
 window.addEventListener("hashchange", route);
 document.addEventListener("DOMContentLoaded", route);

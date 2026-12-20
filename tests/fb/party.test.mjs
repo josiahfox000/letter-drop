@@ -94,3 +94,43 @@ test("party: mystery word drops letters onto the phones", async () => {
   await host.waitForSelector(".verdict >> text=1 of 1 got it", T);
   assert.deepEqual(env.errors, []);
 });
+
+test("party: phone reload keeps its result, same-name takeover asks first, team lists show", async () => {
+  const host = await env.page();
+  await host.goto(env.url + "#host");
+  await host.click('[data-k="teams"][data-v="2"]');
+  for (const m of ["missing", "mystery", "scramble", "spell"]) await host.click(`[data-mode="${m}"]`);
+  await host.click("#open");
+  await host.waitForSelector("#roomcode", T);
+  const code = (await host.textContent("#roomcode")).trim();
+  const mom = await env.page(), kid = await env.page();
+  await joinAs(mom, env.url, code, "Mom");
+  await joinAs(kid, env.url, code, "Kid");
+  await host.waitForFunction(() => document.getElementById("pcount").textContent === "2", null, T);
+  await mom.waitForSelector("text=You're in!", T);
+  await host.click("#begin");
+  await host.waitForSelector(".teamlists >> text=Mom", T);
+
+  await host.click("#next");
+  await mom.waitForSelector("#a", T);
+  const w = await answer(host, code);
+  await send(mom, "nope");
+  await mom.waitForSelector("text=Not quite. 1 try left.", T);
+  assert.equal(await mom.inputValue("#a"), "nope", "a wrong answer stays in the box to fix");
+  await send(mom, w);
+  await mom.waitForSelector(".status.good >> text=Got it!", T);
+  await mom.reload();
+  await mom.waitForSelector(".status.good >> text=Got it!", T);
+  const delay = await mom.$eval("#bar", b => parseFloat(b.style.animationDelay));
+  assert.ok(delay < -0.5, `timer bar picks up where it was (${delay})`);
+
+  // A second "Mom" on another phone, while the first Mom's phone is away: asks before taking over.
+  await mom.close();
+  await host.waitForFunction(() => /of 1 answered/.test(document.getElementById("counts")?.textContent || ""), null, T);   // TV sees her phone go
+  const mom2 = await env.page();
+  await joinAs(mom2, env.url, code, "Mom");
+  await mom2.waitForSelector("text=Someone already joined as Mom", T);
+  await mom2.click("#me");
+  await mom2.waitForSelector(".status.good >> text=Got it!", T);   // it's her seat, with her result
+  assert.deepEqual(env.errors, []);
+});

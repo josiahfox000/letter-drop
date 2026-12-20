@@ -10,6 +10,8 @@ function save() { if (H) LD.store.set(saveKey(H.code), { settings: H.settings, g
 // Run party events one at a time, in the order they arrive.
 let queue = Promise.resolve();
 const serial = fn => (...a) => { queue = queue.then(() => fn(...a)).catch(e => console.error(e)); };
+const now = () => H.relay.serverNow();   // the database's clock, which the phones share
+const once = fn => e => { e.currentTarget.disabled = true; fn(); };   // a double tap can't skip a screen
 const loading = msg => LD.view(`<section class="panel center"><p class="loading">${esc(msg)}</p></section>`);
 
 // ---------- setup ----------
@@ -26,6 +28,7 @@ function hostSetup() {
       <div class="opt"><h3>Rounds</h3><div class="seg wrap">${G.ORDER.map(m =>
         `<button type="button" class="${s.modes.includes(m) ? "on" : ""}" data-mode="${m}">${esc(G.MODES[m].name)}</button>`).join("")}</div></div>
       <div class="opt"><h3>Time</h3>${seg("slow", [[false, "Normal"], [true, "Extra time (+15s)"]])}</div>
+      ${s.modes.includes("spell") && !LD.speech.ok ? `<p class="note">This browser can't speak, so the Spelling Bee round will be silent. Turn that round off or host from another device.</p>` : ""}
       <div class="row"><button id="open" class="btn big">Open the room</button><a href="./" class="btn ghost">Back</a></div>
     </section>`);
     document.querySelectorAll("[data-k]").forEach(b => b.addEventListener("click", () => { s[b.dataset.k] = JSON.parse(b.dataset.v); draw(); }));
@@ -58,7 +61,7 @@ async function createParty(s) {
   relay.cleanupOldRooms();
   LD.store.set(RECENT_KEY, [...game.questions.map(q => q.word), ...recent].slice(0, 150));
   teardown();
-  H = { code, relay, settings: s, game, ref: G.createReferee(game), teamOf: {}, players: {}, fresh: {}, offs: [] };
+  H = { code, relay, settings: s, game, ref: G.createReferee(game), teamOf: {}, players: {}, fresh: {}, wasOnline: {}, offs: [] };
   history.replaceState(null, "", "#host=" + code);
   save(); listen(); render();
 }
@@ -73,17 +76,30 @@ async function hostResume(code) {
   let relay;
   try { relay = await LD.relay(); } catch (e) { return LD.home(e.message); }
   teardown();
-  H = { code, relay, settings: s.settings, game: s.game, ref: G.createReferee(s.game, s.ref), teamOf: s.teamOf || {}, players: {}, fresh: {}, offs: [] };
+  H = { code, relay, settings: s.settings, game: s.game, ref: G.createReferee(s.game, s.ref), teamOf: s.teamOf || {}, players: {}, fresh: {}, wasOnline: {}, offs: [] };
+  H.graceUntil = Date.now() + 2500;   // let answers sent during the reload arrive before time can run out
   listen();
-  pushState();   // phones catch up if the TV died between saving and telling them
-  after();
+  after();   // phones catch up if the TV died between saving and telling them
+  soundPrompt();
+}
+// After a reload nothing has been tapped yet, so the browser keeps the sound off until someone taps.
+function soundPrompt() {
+  if (LD.audioOn()) return;
+  const b = document.createElement("button");
+  b.className = "soundon"; b.textContent = "Tap to turn the sound back on";
+  b.addEventListener("click", () => { LD.initAudio(); b.remove(); });
+  document.body.appendChild(b);
 }
 
 // ---------- live data ----------
 let offGuesses = null, guessQ = -1, tick = null;
 function listen() {
   const { relay, code } = H;
-  H.offs.push(relay.onPlayers(code, p => { H.players = p; live(); }));
+  H.offs.push(relay.onPlayers(code, p => {
+    H.players = p;
+    for (const id in p) if (p[id].online) H.wasOnline[id] = true;
+    fillTeams(); live();
+  }));
   H.offs.push(relay.onClaims(code, serial(onClaim)));
 }
 function teardown() {
@@ -101,31 +117,41 @@ function watchGuesses() {   // listen to the current question's answers only
 async function onClaim(key, c) {
   const name = String(c.name).trim().slice(0, 20);
   const now = Date.now(), seats = Object.fromEntries(Object.entries(H.players).map(([id, p]) =>
-    [id, { ...p, online: p.online || now - (H.fresh[id] || 0) < 15000 }]));
-  const r = G.resolveClaim(seats, c.uid, name);
-  if (r.action === "create" || r.action === "reassign") H.fresh[r.pid] = now;
+    [id, { ...p, online: p.online || (!H.wasOnline[id] && now - (H.fresh[id] || 0) < 15000) }]));   // a brand-new seat counts as taken until its phone checks in
+  const r = G.resolveClaim(seats, c.uid, name, c.takeover === true);
+  if (r.action === "create" || r.action === "reassign") { H.fresh[r.pid] = now; delete H.wasOnline[r.pid]; }
   if (r.action === "create") {
     H.players[r.pid] = { name, uid: c.uid, online: false, score: 0, joinedAt: now };
     await H.relay.addPlayer(H.code, r.pid, { name, uid: c.uid });
-    if (H.settings.teams && H.ref.state.phase !== "lobby") {   // joined mid-game: fill the smallest team
-      H.teamOf[r.pid] = G.smallestTeam(H.teamOf, H.settings.teams);
-      await H.relay.setTeam(H.code, r.pid, H.teamOf[r.pid]);
-    }
     save();
   } else if (r.action === "reassign") {
     H.players[r.pid].uid = c.uid;
     await H.relay.setPlayerUid(H.code, r.pid, c.uid);
   }
-  await H.relay.answerClaim(H.code, key, r.action === "taken" ? "taken" : r.pid);
+  await H.relay.answerClaim(H.code, key, r.action === "taken" || r.action === "exists" ? r.action : r.pid);
+}
+// Teams: anyone online without a team (joined late, or was away at Start) goes on the smallest team.
+function fillTeams() {
+  const n = H.settings.teams;
+  if (!n || H.ref.state.phase === "lobby") return;
+  let changed = false;
+  for (const [pid, p] of Object.entries(H.players)) {
+    if (H.teamOf[pid] != null || !p.online) continue;
+    H.teamOf[pid] = G.smallestTeam(H.teamOf, n); changed = true;
+    H.relay.setTeam(H.code, pid, H.teamOf[pid]).catch(() => {});
+  }
+  if (changed) save();
 }
 
-async function onGuess(key, g, forQ) {
+function onGuess(key, g, forQ) {
   if (!H || !g) return;
-  const res = H.ref.judge({ key, pid: g.pid, text: g.text, q: forQ, now: Date.now() });
+  // Timed by when the database got the answer, not when the TV got round to it, so a busy moment costs nobody points.
+  const res = H.ref.judge({ key, pid: g.pid, text: g.text, q: forQ, now: typeof g.at === "number" ? g.at : now() });
   if (res.type === "ignored") return;
   save();
-  if (res.type === "right") { LD.sfx.right(); await H.relay.setScore(H.code, g.pid, H.ref.scores()[g.pid]); }
-  await H.relay.pushFeed(H.code, { pid: g.pid, q: forQ, ok: res.type === "right", pts: res.pts || 0, left: res.left ?? 0 });
+  const a = H.ref.answers()[g.pid], right = res.type === "right";
+  if (right) LD.sfx.right();
+  H.relay.setResult(H.code, g.pid, { q: forQ, tries: a.tries, ok: a.ok, pts: a.pts }, right ? H.ref.scores()[g.pid] : null).catch(() => {});
   live();
   if (H.ref.allDone(online())) finish();
 }
@@ -134,9 +160,10 @@ const online = () => Object.entries(H.players).filter(([, p]) => p.online).map((
 // ---------- clock ----------
 function startTick() { stopTick(); H.viewKey = null; tick = setInterval(onTick, 250); onTick(); }
 function stopTick() { clearInterval(tick); tick = null; }
+const finishQueued = serial(() => finish());   // after any answers already waiting to be judged
 function onTick() {
   if (!H || H.ref.state.phase !== "playing") return stopTick();
-  const q = H.ref.question(), ms = H.ref.elapsed();
+  const q = H.ref.question(), ms = H.ref.elapsed(now());
   const key = JSON.stringify(G.view(q, ms));
   if (key !== H.viewKey) {   // a letter dropped in or the hint appeared
     const first = H.viewKey === null; H.viewKey = key;
@@ -144,9 +171,11 @@ function onTick() {
   }
   const left = Math.max(0, Math.ceil(q.secs - ms / 1000)), c = $("clock");
   if (c) { c.textContent = left; c.classList.toggle("low", left <= 5); }
-  if (H.ref.timeUp()) finish();
+  if (H.ref.timeUp(now()) && Date.now() > (H.graceUntil || 0) && !H.ending) { H.ending = true; finishQueued(); }
 }
 function finish() {
+  if (!H) return;
+  H.ending = false;
   if (H.ref.state.phase !== "playing") return;
   H.ref.end(); stopTick(); LD.speech.stop(); LD.sfx.end();
   save(); pushState(); render();
@@ -156,6 +185,7 @@ function finish() {
 function roster() {
   return Object.fromEntries(Object.entries(H.players).map(([id, p]) => [id, { ...p, team: H.teamOf[id] ?? p.team }]));
 }
+const teamRows = () => G.teamStandings(roster(), H.ref.scores(), H.settings.teams, H.ref.played());
 function revealStats() {
   const ans = H.ref.answers(), right = Object.entries(ans).filter(([, a]) => a.ok).sort((a, b) => a[1].ms - b[1].ms);
   const players = Math.max(online().length, Object.keys(ans).length);
@@ -166,8 +196,9 @@ function pushState() {
   const s = H.ref.state, q = H.ref.question(), g = H.game;
   const st = { game: "letter", phase: s.phase, song: s.q, round: q.round, rounds: g.modes.length, k: q.k, perRound: g.perRound,
     mode: q.mode, modeName: G.MODES[q.mode].name, how: G.MODES[q.mode].how, teams: H.settings.teams || 0, tries: q.tries };
-  if (s.phase === "playing") { const ms = H.ref.elapsed(); st.view = G.view(q, ms); st.left = Math.max(0, q.secs - ms / 1000); st.secs = q.secs; }
+  if (s.phase === "playing") { const ms = H.ref.elapsed(now()); st.view = G.view(q, ms); st.secs = q.secs; st.endsAt = s.startedAt + q.secs * 1000; }
   if (s.phase === "reveal") { st.answer = { word: q.word, def: q.def }; st.stats = revealStats(); }
+  if (H.settings.teams && s.phase !== "lobby") st.teamBoard = teamRows().map(({ team, name, color, score, place }) => ({ team, name, color, score, place }));
   return H.relay.setState(H.code, st);
 }
 
@@ -184,13 +215,12 @@ const sayWord = q => { if (H?.ref.question() === q && H.ref.state.phase === "pla
 async function begin() {
   LD.initAudio(); LD.stayAwake();
   const n = H.settings.teams;
-  if (n) {
-    H.teamOf = G.assignTeams(Object.keys(H.players), n);
-    await Promise.all(Object.entries(H.teamOf).map(([pid, t]) => H.relay.setTeam(H.code, pid, t)));
-  }
+  if (n) H.teamOf = G.assignTeams(online(), n);   // people who are here now; anyone else gets a team when they show up
   H.ref.start(); after();
+  if (n) await Promise.all(Object.entries(H.teamOf).map(([pid, t]) => H.relay.setTeam(H.code, pid, t).catch(() => {})));
+  fillTeams();
 }
-const next = () => { LD.initAudio(); LD.stayAwake(); H.ref.next(); after(); };
+const next = () => { LD.initAudio(); LD.stayAwake(); H.ref.next(now()); after(); };
 
 // ---------- screens ----------
 function joinBox(big) {
@@ -201,7 +231,7 @@ const teamChip = t => t == null || !H.settings.teams ? "" : `<em class="dot" sty
 function board(limit = 8) {
   const players = roster();
   if (H.settings.teams && H.ref.state.phase !== "lobby") {
-    return G.teamStandings(players, H.ref.scores(), H.settings.teams).map(r =>
+    return teamRows().map(r =>
       `<li style="--c:${r.color}"><span>${r.place}</span><b>${teamChip(r.team)}${esc(r.name)} <small>${r.size} players</small></b><i>${r.score}</i></li>`).join("");
   }
   const rows = G.standings(players, H.ref.scores());
@@ -238,7 +268,7 @@ function lobby() {
       <div class="row"><button id="begin" class="btn big" ${n ? "" : "disabled"}>Start game</button><a href="./" class="btn ghost">Leave</a></div>
       <p class="sub small">Starting also turns on the sound, so tap it on the device that's on the TV.</p>
     </div>${joinBox(true)}</section>`);
-  $("begin").addEventListener("click", begin);
+  $("begin").addEventListener("click", once(begin));
 }
 
 function intro() {
@@ -248,9 +278,16 @@ function intro() {
       <h1 class="mode-title">${esc(m.name)}</h1>
       <p class="how-big">${esc(m.how)}</p>
       <p class="sub">${H.game.perRound} words · ${q.secs} seconds each · ${m.tries} tries · faster right answers score more</p>
+      ${H.settings.teams && q.round === 0 ? teamLists() : ""}
       <div class="row center"><button id="next" class="btn big">Go</button></div>
     </div>${side()}</section>`);
-  $("next").addEventListener("click", next);
+  $("next").addEventListener("click", once(next));
+}
+
+// Who's on which team, shown before the first round.
+function teamLists() {
+  return `<div class="teamlists">${teamRows().sort((a, b) => a.team - b.team).map(r =>
+    `<div style="--c:${r.color}"><h3>${esc(r.name)}</h3><p>${r.members.map(esc).join(", ") || "Nobody yet"}</p></div>`).join("")}</div>`;
 }
 
 function playing() {
@@ -258,14 +295,14 @@ function playing() {
   LD.view(`<section class="tv">
     <div class="stage-col">${header(q)}
       <div class="clockrow"><div id="clock" class="clock">${q.secs}</div>
-        <div class="timebar"><i style="animation-duration:${Math.max(0.1, q.secs - H.ref.elapsed() / 1000)}s"></i></div></div>
-      <div id="prompt" class="prompt">${LD.prompt(G.view(q, H.ref.elapsed()), true)}</div>
+        <div class="timebar"><i style="animation-duration:${Math.max(0.1, q.secs - H.ref.elapsed(now()) / 1000)}s"></i></div></div>
+      <div id="prompt" class="prompt">${LD.prompt(G.view(q, H.ref.elapsed(now())), true)}</div>
       ${q.mode === "spell" ? `<div class="row center"><button id="say" class="btn ghost">Say it again</button></div>` : ""}
       <div id="counts" class="counts">${counts()}</div>
       <div class="row center"><button id="stop" class="btn ghost small-btn">End this word</button></div>
     </div>${side()}</section>`);
   $("say")?.addEventListener("click", () => { LD.initAudio(); LD.speech.word(q.word, q.sent); });
-  $("stop").addEventListener("click", finish);
+  $("stop").addEventListener("click", once(finishQueued));
 }
 
 function reveal() {
@@ -278,7 +315,7 @@ function reveal() {
       ${st.fast.length ? `<ol class="fast">${st.fast.map((f, i) => `<li><span>${["1st", "2nd", "3rd"][i]}</span><b>${esc(f.name)}</b><i>${f.secs}s · +${f.pts}</i></li>`).join("")}</ol>` : ""}
       <div class="row center"><button id="next" class="btn big">${last ? "See the scores" : "Next word"}</button></div>
     </div>${side()}</section>`);
-  $("next").addEventListener("click", next);
+  $("next").addEventListener("click", once(next));
 }
 
 function standings() {
@@ -287,16 +324,19 @@ function standings() {
     <h1>${done ? "That's the last round!" : "Scores so far"}</h1>
     <ol id="board" class="board big">${board(10)}</ol>
     <div class="row center"><button id="next" class="btn big">${done ? "Final results" : "Next round"}</button></div></section>`);
-  $("next").addEventListener("click", next);
+  $("next").addEventListener("click", once(next));
 }
 
 function podium() {
   stopTick(); LD.sfx.fanfare();
   const players = roster(), scores = H.ref.scores(), t = H.settings.teams;
   const rows = G.standings(players, scores);
-  const top = t ? G.teamStandings(players, scores, t).map(r => ({ ...r, label: r.name + " team" })) : rows.map(r => ({ ...r, label: r.name }));
+  const top = t ? teamRows().map(r => ({ ...r, label: r.name + " team" })) : rows.map(r => ({ ...r, label: r.name }));
   const pod = [top.find(r => r.place === 2) || top[1], top[0], top.find(r => r.place === 3) || top[2]];
-  LD.view(`<section class="panel center podium-wrap"><p class="kicker">Final results</p><h1>${top[0] ? `${esc(top[0].label)} wins!` : "Game over"}</h1>
+  const winners = top.filter(r => r.place === 1).map(r => r.label);
+  const title = !winners.length ? "Game over" : winners.length === 1 ? `${esc(winners[0])} wins!`
+    : `It's a tie! ${winners.map(esc).join(" & ")}`;
+  LD.view(`<section class="panel center podium-wrap"><p class="kicker">Final results</p><h1>${title}</h1>
     <div class="podium">${pod.map((r, i) => r ? `<div class="step s${[2, 1, 3][i]}" ${r.color ? `style="--c:${r.color}"` : ""}><b>${esc(r.label)}</b><span>${r.score}</span><i>${LD.ord(r.place)}</i></div>` : `<div class="step empty"></div>`).join("")}</div>
     ${t ? `<h3>Top spellers</h3>` : ""}
     <ol class="board final">${rows.slice(0, t ? 5 : 15).map(r => `<li><span>${r.place}</span><b>${teamChip(r.team)}${esc(r.name)}</b><i>${r.score}</i></li>`).join("")}</ol>

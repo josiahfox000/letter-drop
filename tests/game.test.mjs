@@ -143,6 +143,15 @@ test("team score is the average per member", () => {
   const rows = G.teamStandings(players, { a: 1000, b: 0, c: 900 }, 2);
   assert.equal(rows[0].name, "Blue"); assert.equal(rows[0].score, 900);
   assert.equal(rows[1].score, 500);
+  const counted = G.teamStandings(players, { a: 1000, b: 0, c: 900 }, 2, new Set(["a", "c"]));
+  assert.equal(counted[0].name, "Red", "no-show b doesn't count"); assert.equal(counted[0].score, 1000);
+  assert.deepEqual(counted[0].members, ["A", "B"]);
+});
+
+test("words flagged noScramble never get scrambled", () => {
+  const words = [{ w: "garden", lvl: 1, def: "d", s: "a garden.", noScramble: true }, { w: "pencil", lvl: 1, def: "d", s: "a pencil." }];
+  const g = G.buildGame(words, { modes: ["scramble"], perRound: 2 }, 3);
+  assert.deepEqual(g.questions.map(q => q.word), ["pencil"]);
 });
 
 test("standings share places on ties", () => {
@@ -154,6 +163,7 @@ test("names: same phone keeps its seat, online names are taken, offline names ca
   const players = { p1: { name: "Mom", uid: "u1", online: true }, p2: { name: "Dad", uid: "u2", online: false } };
   assert.deepEqual(G.resolveClaim(players, "u1", "mom"), { action: "same", pid: "p1" });
   assert.deepEqual(G.resolveClaim(players, "u9", "Mom"), { action: "taken" });
-  assert.deepEqual(G.resolveClaim(players, "u9", "Dad"), { action: "reassign", pid: "p2" });
+  assert.deepEqual(G.resolveClaim(players, "u9", "Dad"), { action: "exists" }, "asks first");
+  assert.deepEqual(G.resolveClaim(players, "u9", "Dad", true), { action: "reassign", pid: "p2" });
   assert.equal(G.resolveClaim(players, "u9", "Kid").action, "create");
 });

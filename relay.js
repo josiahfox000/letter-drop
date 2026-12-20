@@ -14,7 +14,8 @@ function createRelay(cfg) {
   const R = (code, path = "") => db.ref(`rooms/${code}${path ? "/" + path : ""}`);
   const clean = o => JSON.parse(JSON.stringify(o));   // Firebase refuses undefined values
   const listen = (ref, ev, fn) => { ref.on(ev, fn); return () => ref.off(ev, fn); };
-  let uid = null, readyP = null;
+  let uid = null, readyP = null, offset = 0;
+  db.ref(".info/serverTimeOffset").on("value", s => { offset = s.val() || 0; });   // so every device agrees on the time
 
   // Signs in anonymously once; the browser keeps the same sign-in across reloads.
   function ready() {
@@ -30,6 +31,7 @@ function createRelay(cfg) {
   return {
     ready,
     uid: () => uid,
+    serverNow: () => Date.now() + offset,
     close() { db.goOffline(); return app.delete().catch(() => {}); },
 
     // ----- host -----
@@ -39,13 +41,15 @@ function createRelay(cfg) {
     },
     async cleanupOldRooms() {
       try {
-        const snap = await db.ref("rooms").orderByChild("createdAt").endAt(Date.now() - 86400000 - 60000).limitToFirst(20).once("value");
+        const snap = await db.ref("rooms").orderByChild("createdAt").startAt(1).endAt(Date.now() - 86400000 - 60000).limitToFirst(20).once("value");
         await Promise.all(Object.keys(snap.val() || {}).map(c => R(c).remove().catch(() => {})));
       } catch {}
     },
     setState: (code, state) => R(code, "state").set(clean(state)),
     setScore: (code, pid, score) => R(code, `players/${pid}/score`).set(score),
     setTeam: (code, pid, team) => R(code, `players/${pid}/team`).set(team),
+    // A player's result for the current word (and their new score), which their phone reads.
+    setResult: (code, pid, res, score) => R(code, `players/${pid}`).update(clean(score == null ? { res } : { res, score })),
     addPlayer: (code, pid, { name, uid: puid }) => R(code, `players/${pid}`).set({ name, uid: puid, score: 0, online: false, joinedAt: SV }),
     setPlayerUid: (code, pid, puid) => R(code, `players/${pid}/uid`).set(puid),
     answerClaim: (code, key, result) => R(code, `claims/${key}/result`).set(result),
@@ -61,12 +65,12 @@ function createRelay(cfg) {
 
     // ----- player -----
     // Asks the host for a name. Resolves to the player id, or "taken".
-    claim(code, name) {
+    claim(code, name, takeover) {
       const ref = R(code, "claims").push();
       return new Promise((res, rej) => {
         const t = setTimeout(() => { off(); rej(new Error("timeout")); }, 10000);
         const off = listen(ref.child("result"), "value", s => { if (s.exists()) { clearTimeout(t); off(); res(s.val()); } });
-        ref.set({ uid, name }).catch(e => { clearTimeout(t); off(); rej(e); });
+        ref.set(takeover ? { uid, name, takeover: true } : { uid, name }).catch(e => { clearTimeout(t); off(); rej(e); });
       });
     },
     // Marks the player online now and after every reconnect; offline when the connection drops.
